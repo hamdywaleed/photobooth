@@ -1559,11 +1559,11 @@ elif role == "admin":
         if selected_branch == "9A":
             fixed_daily_per_branch = 255.0
         elif selected_branch == "Heaven":
-            fixed_daily_per_branch = 167.0
+            fixed_daily_per_branch = 0.0
         elif selected_branch == "Events":
             fixed_daily_per_branch = 0.0
         else:
-            fixed_daily_per_branch = 422.0
+            fixed_daily_per_branch = 255.0
 
         cfg_cost_val = float(get_branch_settings("9A").get("cost_per_print", 1.1))
         behavior_df['paper_cost'] = behavior_df['total_prints'] * cfg_cost_val
