@@ -578,6 +578,49 @@ def get_current_safe_balance():
         res = conn.execute(text("SELECT COALESCE(SUM(amount), 0) FROM safe_transactions")).fetchone()
         return float(res[0]) if res else 0.0
 
+def settle_branch_days(branch_name: str, days_list: list):
+    """توريد قائمة أيام محددة لفرع معين للخزينة في عملية واحدة."""
+    if not days_list:
+        return 0.0
+    now_str = get_egypt_now_str()
+    today_str = get_egypt_today_str()
+    total_settled_cash = 0.0
+    settled_labels = []
+
+    with engine.begin() as conn:
+        for item in days_list:
+            d_str = item["date"]
+            arabic_day_name = item["day_name"]
+            net_day_cash = float(item["net"])
+
+            conn.execute(text("""
+                UPDATE expenses SET category = 'نثريات مسواة' 
+                WHERE branch = :b AND (day_id IN (SELECT id FROM days WHERE date = :date) OR date = :date) 
+                AND category = 'نثريات وتشغيل' AND paid_from = 'drawer'
+            """), {"b": branch_name, "date": d_str})
+
+            conn.execute(text("""
+                UPDATE transactions SET is_collected = 1 
+                WHERE branch = :b AND day_id IN (SELECT id FROM days WHERE date = :date) AND is_collected = 0
+            """), {"b": branch_name, "date": d_str})
+
+            total_settled_cash += net_day_cash
+            settled_labels.append(f"{arabic_day_name} ({d_str})")
+
+        if total_settled_cash > 0:
+            summary_notes = f"توريد عهدة ({len(days_list)} أيام): " + "، ".join(settled_labels[:5])
+            if len(settled_labels) > 5:
+                summary_notes += f" +{len(settled_labels) - 5} أيام أخرى"
+            conn.execute(text("""
+                INSERT INTO safe_transactions (timestamp, date, type, amount, source_destination, notes)
+                VALUES (:ts, :date, 'collection', :amount, :src, :notes)
+            """), {
+                "ts": now_str, "date": today_str, "amount": total_settled_cash,
+                "src": f"فرع {branch_name}", "notes": summary_notes
+            })
+
+    return total_settled_cash
+
 # ----------------- STOCK ALERT HELPER -----------------
 def render_stock_alert(stock_count: int, branch_name: str = ""):
     prefix = f"فرع {branch_name}: " if branch_name else "المخزن العام: "
@@ -1006,6 +1049,8 @@ elif role == "admin":
                         if warehouse_refills >= refills_to_send:
                             transfer_ink_to_branch(target_b_ink, int(refills_to_send), ink_trans_notes)
                             st.rerun()
+                        else:
+                            st.error("⚠️ رصيد الحبر بالمخزن غير كافٍ!")
 
             with st.expander("✂️ تسوية / سحب رصيد ورق من فرع (بالورقة)"):
                 with st.form("manual_adjust_stock_form", clear_on_submit=True):
@@ -1202,9 +1247,7 @@ elif role == "admin":
         total_actual_cash_spent = all_actual_opex_df['amount'].sum() if not all_actual_opex_df.empty else 0.0
         total_actual_spent_with_paper = total_actual_cash_spent + cogs_total
 
-        # الربح الفعلي الواقعي (إيرادات - مصاريف فعلية مسجلة - تكلفة ورق)
         actual_net_profit = total_rev_all - total_actual_spent_with_paper
-        # الربح المستهدف (إيرادات - إجمالي المستهدف الشهري)
         target_net_profit = total_rev_all - total_obligations
         profit_diff_vs_target = actual_net_profit - target_net_profit
 
@@ -1213,7 +1256,6 @@ elif role == "admin":
         else:
             break_even_pct = 100.0 if total_rev_all > 0 else 0.0
 
-        # نسبة هامش الربح الفعلي الواقعي
         actual_profit_margin_pct = (actual_net_profit / total_rev_all * 100.0) if total_rev_all > 0 else 0.0
         capital_recovery_pct = min((total_drawings / initial_capital) * 100.0, 100.0)
 
@@ -1357,10 +1399,10 @@ elif role == "admin":
         day_kpi3.metric("📅 أيام الشهر الكلية", f"{total_days_in_month} يوم")
 
         # ==============================================================
-        # قسم توريد عهدة الفروع بالأيام (مع إجمالي العهدة فوق)
+        # قسم توريد عهدة الفروع (تحديد أيام متعددة أو توريد الكل للخزينة)
         # ==============================================================
         st.markdown("---")
-        st.subheader("📥 تصفية وتوريد عهدة الفروع (الأيام الكاملة)")
+        st.subheader("📥 تصفية وتوريد عهدة الفروع إلى الخزينة")
         b_list = ["9A", "Heaven"] if selected_branch == "الكل" else ([selected_branch] if selected_branch in ["9A", "Heaven"] else [])
         has_pending_days = False
 
@@ -1404,55 +1446,52 @@ elif role == "admin":
                     net_day_cash = float(d_sales) - float(d_exp)
                     total_branch_pending_cash += net_day_cash
                     
+                    label_str = f"{arabic_day_name} ({d_str}) — صافي: {net_day_cash:,.0f} ج [مبيعات: {float(d_sales):,.0f} | نثريات: {float(d_exp):,.0f}]"
                     days_calc_list.append({
                         "date": d_str,
                         "day_name": arabic_day_name,
                         "sales": float(d_sales),
                         "expenses": float(d_exp),
-                        "net": net_day_cash
+                        "net": net_day_cash,
+                        "label": label_str
                     })
 
                 with st.expander(f"🏢 فرع {b_name} | إجمالي العهدة المعلقة: **{total_branch_pending_cash:,.0f} ج.م** ({len(days_calc_list)} أيام معلقة)", expanded=True):
-                    
-                    for item in days_calc_list:
-                        d_str = item["date"]
-                        arabic_day_name = item["day_name"]
-                        net_day_cash = item["net"]
-                        d_sales = item["sales"]
-                        d_exp = item["expenses"]
-                        
-                        col_info, col_btn = st.columns([3, 1])
-                        with col_info:
-                            st.markdown(f"📅 **يوم {arabic_day_name}** ({d_str}) &nbsp; | &nbsp; الصافي بالدرج: **{net_day_cash:,.0f} ج.م** &nbsp; `(مبيعات: {d_sales:,.0f} - نثريات: {d_exp:,.0f})`")
-                        
-                        with col_btn:
-                            if st.button(f"توريد يوم {arabic_day_name}", key=f"btn_day_{b_name}_{d_str}", use_container_width=True):
-                                now_str = get_egypt_now_str()
-                                today_str = get_egypt_today_str()
-                                
-                                with engine.begin() as conn:
-                                    conn.execute(text("""
-                                        UPDATE expenses SET category = 'نثريات مسواة' 
-                                        WHERE branch = :b AND (day_id IN (SELECT id FROM days WHERE date = :date) OR date = :date) 
-                                        AND category = 'نثريات وتشغيل' AND paid_from = 'drawer'
-                                    """), {"b": b_name, "date": d_str})
-                                    
-                                    conn.execute(text("""
-                                        UPDATE transactions SET is_collected = 1 
-                                        WHERE branch = :b AND day_id IN (SELECT id FROM days WHERE date = :date) AND is_collected = 0
-                                    """), {"b": b_name, "date": d_str})
+                    label_to_item = {item["label"]: item for item in days_calc_list}
+                    selected_labels = st.multiselect(
+                        f"اختر الأيام المراد توريدها من فرع {b_name}:",
+                        options=list(label_to_item.keys()),
+                        key=f"ms_days_{b_name}"
+                    )
 
-                                    if net_day_cash > 0:
-                                        conn.execute(text("""
-                                            INSERT INTO safe_transactions (timestamp, date, type, amount, source_destination, notes)
-                                            VALUES (:ts, :date, 'collection', :amount, :src, :notes)
-                                        """), {
-                                            "ts": now_str, "date": today_str, "amount": net_day_cash, 
-                                            "src": f"فرع {b_name}", "notes": f"توريد عهدة يوم كامل ({arabic_day_name} - {d_str})"
-                                        })
-                                
-                                st.success(f"تم توريد يوم {arabic_day_name} ({d_str}) بالكامل بنجاح!")
-                                st.rerun()
+                    selected_items = [label_to_item[lbl] for lbl in selected_labels]
+                    selected_sum = sum(x["net"] for x in selected_items)
+
+                    if selected_items:
+                        st.info(f"المحدد: **{len(selected_items)}** يوم | إجمالي المبلغ المحدد للتوريد للخزينة: **{selected_sum:,.0f} ج.م**")
+
+                    act_col1, act_col2 = st.columns(2)
+                    with act_col1:
+                        if st.button(
+                            f"✅ توريد الأيام المحددة ({len(selected_items)})",
+                            key=f"btn_settle_sel_{b_name}",
+                            use_container_width=True,
+                            disabled=len(selected_items) == 0
+                        ):
+                            settled_amt = settle_branch_days(b_name, selected_items)
+                            st.success(f"تم توريد {len(selected_items)} أيام من فرع {b_name} بإجمالي {settled_amt:,.0f} ج.م إلى الخزينة!")
+                            st.rerun()
+
+                    with act_col2:
+                        if st.button(
+                            f"🚀 توريد الكل ({len(days_calc_list)} أيام | {total_branch_pending_cash:,.0f} ج)",
+                            key=f"btn_settle_all_{b_name}",
+                            type="primary",
+                            use_container_width=True
+                        ):
+                            settled_amt = settle_branch_days(b_name, days_calc_list)
+                            st.success(f"تم توريد جميع الأيام المعلقة ({len(days_calc_list)} أيام) لفرع {b_name} بإجمالي {settled_amt:,.0f} ج.م إلى الخزينة!")
+                            st.rerun()
 
         if not has_pending_days:
             st.success("✅ جميع الأيام مصّفاة ولا توجد أي عهد أيام معلقة!")
