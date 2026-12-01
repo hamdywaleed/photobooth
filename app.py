@@ -172,7 +172,6 @@ def get_db_engine():
     try:
         if "DATABASE_URL" in st.secrets:
             url = st.secrets["DATABASE_URL"]
-            # Fix for SQLAlchemy default driver mismatch with psycopg2-binary
             if url.startswith("postgres://"):
                 url = url.replace("postgres://", "postgresql+psycopg2://", 1)
             elif url.startswith("postgresql://"):
@@ -364,7 +363,6 @@ def get_waste_count(branch_name: str = None):
     egypt_now = get_egypt_now()
     business_now = egypt_now - timedelta(hours=4)
     
-    # حساب بداية الشهر التجاري (يوم 1) ثم إضافة 4 ساعات لنصل لوقت الواقع
     month_start_business = business_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     month_start_actual = month_start_business + timedelta(hours=4)
     start_str = month_start_actual.strftime("%Y-%m-%d %H:%M:%S")
@@ -830,7 +828,7 @@ if role == "employee":
                     record_transaction(branch, 2, 90.0)
                     st.rerun()
         with btn_col3:
-            if st.button("📸 كارت رباعي\n(120 ج - 3 ورقات)", use_container_width=True):
+            if st.button("📸 كارت رباعي\n(120 ج - 3 ورقة)", use_container_width=True):
                 if current_stock < 3:
                     st.error("⚠️ رصيد الورق غير كافٍ!")
                 else:
@@ -1199,15 +1197,24 @@ elif role == "admin":
             cogs_total = (p_9a * float(cfg_9a.get("cost_per_print", 1.1))) + (p_h * float(cfg_heaven.get("cost_per_print", 1.1))) + (p_ev * 1.1)
 
         total_obligations = monthly_fixed_total + paid_opex_total + cogs_total
-        actual_cash_and_paper_spent = paid_opex_total + cogs_total
-        net_profit = total_rev_all - total_obligations
+
+        all_actual_opex_df = exp_subset.copy() if not exp_subset.empty else pd.DataFrame()
+        total_actual_cash_spent = all_actual_opex_df['amount'].sum() if not all_actual_opex_df.empty else 0.0
+        total_actual_spent_with_paper = total_actual_cash_spent + cogs_total
+
+        # الربح الفعلي الواقعي (إيرادات - مصاريف فعلية مسجلة - تكلفة ورق)
+        actual_net_profit = total_rev_all - total_actual_spent_with_paper
+        # الربح المستهدف (إيرادات - إجمالي المستهدف الشهري)
+        target_net_profit = total_rev_all - total_obligations
+        profit_diff_vs_target = actual_net_profit - target_net_profit
 
         if total_obligations > 0:
-            break_even_pct = min((total_rev_all / total_obligations) * 100.0, 100.0) if net_profit <= 0 else 100.0
+            break_even_pct = min((total_rev_all / total_obligations) * 100.0, 100.0) if target_net_profit <= 0 else 100.0
         else:
             break_even_pct = 100.0 if total_rev_all > 0 else 0.0
 
-        profit_margin_pct = (net_profit / total_rev_all * 100.0) if total_rev_all > 0 else 0.0
+        # نسبة هامش الربح الفعلي الواقعي
+        actual_profit_margin_pct = (actual_net_profit / total_rev_all * 100.0) if total_rev_all > 0 else 0.0
         capital_recovery_pct = min((total_drawings / initial_capital) * 100.0, 100.0)
 
         now_dt = datetime.now()
@@ -1272,10 +1279,6 @@ elif role == "admin":
                 st.write(f"- تكلفة الورق الفعلي: {cogs_total:,.0f} ج")
 
         with kpi4:
-            all_actual_opex_df = exp_subset.copy() if not exp_subset.empty else pd.DataFrame()
-            total_actual_cash_spent = all_actual_opex_df['amount'].sum() if not all_actual_opex_df.empty else 0.0
-            total_actual_spent_with_paper = total_actual_cash_spent + cogs_total
-
             st.metric("💸 المصاريف الفعلية + الورق", f"{total_actual_spent_with_paper:,.0f} ج.م", delta="المنصرف الفعلي")
             with st.popover("ℹ️ تفاصيل المصاريف الفعلية"):
                 st.markdown("##### 💸 تفاصيل المنصرف الفعلي لكافة البنود")
@@ -1290,12 +1293,21 @@ elif role == "admin":
                 st.write(f"**إجمالي المنصرف النقدي والورقي:** {total_actual_spent_with_paper:,.0f} ج")
 
         with kpi5:
-            st.metric("📈 صافي الأرباح الصافية", f"{net_profit:,.0f} ج.م", delta=f"{net_profit:,.0f}", delta_color="normal")
-            with st.popover("ℹ️ تفاصيل صافي الأرباح"):
-                st.markdown("##### 📈 معادلة صافي الربح")
+            st.metric(
+                "📈 صافي الأرباح الفعلية",
+                f"{actual_net_profit:,.0f} ج.م",
+                delta=f"المستهدف: {target_net_profit:,.0f} ج ({profit_diff_vs_target:+,.0f})",
+                delta_color="normal"
+            )
+            with st.popover("ℹ️ مقارنة الربح الفعلي والمستهدف"):
+                st.markdown("##### 📈 معادلة الربح الفعلي مقابل المستهدف")
                 st.write(f"- إجمالي الإيرادات: {total_rev_all:,.0f} ج")
+                st.write(f"- ناقص المصاريف الفعلية + الورق: {total_actual_spent_with_paper:,.0f} ج")
+                st.write(f"- **صافي الربح الفعلي الواقعي:** {actual_net_profit:,.0f} ج")
+                st.markdown("---")
                 st.write(f"- ناقص إجمالي المستهدف الشهري: {total_obligations:,.0f} ج")
-                st.write(f"- صافي الربح اللحظي: {net_profit:,.0f} ج")
+                st.write(f"- **صافي الربح حسب المستهدف:** {target_net_profit:,.0f} ج")
+                st.write(f"- **الفرق (فعلي - مستهدف):** {profit_diff_vs_target:+,.0f} ج")
         
         kpi5, kpi6, kpi7, kpi8 = st.columns(4)
         
@@ -1331,8 +1343,8 @@ elif role == "admin":
             st.metric("🎯 نسبة تغطية المصاريف والتزامات", f"{break_even_pct:.1f}%")
             st.progress(int(break_even_pct))
         with bar2:
-            st.metric("📊 نسبة هامش الأرباح للإيراد", f"{profit_margin_pct:.1f}%")
-            st.progress(max(min(int(profit_margin_pct), 100), 0))
+            st.metric("📊 نسبة هامش الربح الفعلي للإيراد", f"{actual_profit_margin_pct:.1f}%", delta=f"ربح فعلي: {actual_net_profit:,.0f} ج")
+            st.progress(max(min(int(actual_profit_margin_pct), 100), 0))
         with bar3:
             st.metric("💼 نسبة استرداد رأس المال (110 ألف)", f"{capital_recovery_pct:.1f}%", f"المسحب: {total_drawings:,.0f} ج")
             st.progress(int(capital_recovery_pct))
@@ -1366,7 +1378,6 @@ elif role == "admin":
             if not pending_days_df.empty:
                 has_pending_days = True
                 
-                # حساب إجمالي العهدة المعلقة لهذا الفرع قبل العرض
                 total_branch_pending_cash = 0.0
                 days_calc_list = []
                 
@@ -1401,7 +1412,6 @@ elif role == "admin":
                         "net": net_day_cash
                     })
 
-                # عرض إجمالي العهدة المعلقة في عنوان الـ Expander
                 with st.expander(f"🏢 فرع {b_name} | إجمالي العهدة المعلقة: **{total_branch_pending_cash:,.0f} ج.م** ({len(days_calc_list)} أيام معلقة)", expanded=True):
                     
                     for item in days_calc_list:
@@ -1702,4 +1712,3 @@ elif role == "admin":
                         exp_exp = pd.read_sql_query(text("SELECT e.timestamp, d.date, e.branch, e.amount, e.description, e.created_by, e.category FROM expenses e JOIN days d ON e.day_id = d.id ORDER BY e.timestamp DESC"), conn)
                     csv_exp = exp_exp.to_csv(index=False).encode('utf-8-sig')
                     st.download_button("📥 اضغط لبدء تنزيل شيت المصروفات", data=csv_exp, file_name=f"expenses_{today_date_str}.csv", mime="text/csv", use_container_width=True)
-
