@@ -1202,6 +1202,7 @@ elif role == "admin":
             filtered_tx = all_tx_raw.loc[mask_tx].copy() if not all_tx_raw.empty else pd.DataFrame()
             filtered_exp = all_exp_raw.loc[mask_exp].copy() if not all_exp_raw.empty else pd.DataFrame()
         else:
+            start_dt, end_dt = min_date, max_date
             filtered_tx = all_tx_raw.copy()
             filtered_exp = all_exp_raw.copy()
 
@@ -1270,6 +1271,30 @@ elif role == "admin":
         
         break_even_days_needed = min(max(break_even_days_needed, 0), total_days_in_month)
         profit_days_count = max(total_days_in_month - break_even_days_needed, 0) if total_rev_all >= total_obligations else 0
+
+        # ==============================================================
+        # حساب مؤشرات التسعير وحركة الزباين (للفروع الثابتة والعمليات المدفوعة فقط - بدون إيفنتات)
+        # ==============================================================
+        branch_scope_list = ["9A", "Heaven"] if selected_branch in ["الكل", "Events"] else [selected_branch]
+        if not filtered_tx.empty:
+            paid_branch_tx = filtered_tx[
+                (filtered_tx['branch'].isin(branch_scope_list)) &
+                (filtered_tx['amount_paid'] > 0)
+            ].copy()
+        else:
+            paid_branch_tx = pd.DataFrame()
+
+        paid_tx_count = len(paid_branch_tx)
+        paid_tx_rev = float(paid_branch_tx['amount_paid'].sum()) if not paid_branch_tx.empty else 0.0
+        avg_tx_value = (paid_tx_rev / paid_tx_count) if paid_tx_count > 0 else 0.0
+
+        # حساب متوسط عدد الزباين اليومي بمراعاة 4 أيام إجازة شهرية
+        total_period_days = max((end_dt - start_dt).days + 1, 1)
+        proportional_leave_days = round(4.0 * (total_period_days / 30.0))
+        expected_working_days = max(total_period_days - proportional_leave_days, 1)
+        actual_active_days = paid_branch_tx['date'].nunique() if not paid_branch_tx.empty else 0
+        effective_working_days = max(expected_working_days, actual_active_days, 1)
+        avg_daily_customers = paid_tx_count / effective_working_days
 
         with engine.connect() as conn:
             uncoll_sales = conn.execute(text("SELECT COALESCE(SUM(amount_paid), 0) FROM transactions WHERE is_collected = 0")).fetchone()[0]
@@ -1379,7 +1404,44 @@ elif role == "admin":
             st.metric("💼 إجمالي الأرباح المسحوبة", f"{total_drawings:,.0f} ج.م", delta="مسحوبات شركاء", delta_color="off")
         with kpi8:
             st.metric("🗑️ تالف / 🎁 مجاني", f"{waste_count} تالف | {free_count} هدايا")
+
+        # صف مؤشرات التسعير والزباين للفروع فقط (مدفوعة وبدون إيفنتات)
+        st.markdown("---")
+        st.markdown("#### 🎯 مؤشرات التسعير وحركة الزباين (الفروع الثابتة — العمليات المدفوعة فقط)")
+        pr_c1, pr_c2 = st.columns(2)
+        with pr_c1:
+            st.metric(
+                "💳 متوسط قيمة العملية الواحدة (AOV)",
+                f"{avg_tx_value:,.1f} ج.م",
+                delta=f"من {paid_tx_count:,} عملية مدفوعة",
+                delta_color="off"
+            )
+            with st.popover("ℹ️ تفاصيل متوسط العملية للفروع"):
+                st.markdown("##### 💳 مقارنة متوسط العملية بين الفروع")
+                for b_item in ["9A", "Heaven"]:
+                    b_df = filtered_tx[(filtered_tx['branch'] == b_item) & (filtered_tx['amount_paid'] > 0)] if not filtered_tx.empty else pd.DataFrame()
+                    b_cnt = len(b_df)
+                    b_avg = (b_df['amount_paid'].sum() / b_cnt) if b_cnt > 0 else 0.0
+                    b_prints_avg = (b_df['prints_count'].sum() / b_cnt) if b_cnt > 0 else 0.0
+                    st.write(f"- فرع **{b_item}**: **{b_avg:,.1f} ج.م** ({b_cnt:,} عملية | متوسط {b_prints_avg:.1f} ورقة/عملية)")
+                st.caption("مستبعد منه الإيفنتات والعمليات المجانية (0 ج).")
+
+        with pr_c2:
+            st.metric(
+                "👥 متوسط عدد الزباين اليومي",
+                f"{avg_daily_customers:,.1f} زبون / يوم",
+                delta=f"على {effective_working_days} يوم عمل (بعد خصم {proportional_leave_days} إجازة)",
+                delta_color="off"
+            )
+            with st.popover("ℹ️ تفاصيل حساب متوسط الزباين اليومي"):
+                st.markdown("##### 👥 طريقة حساب أيام العمل")
+                st.write(f"- إجمالي أيام الفترة المحددة: {total_period_days} يوم")
+                st.write(f"- أيام الإجازة الشهرية المخصومة بالتناسب (4 أيام/شهر): {proportional_leave_days} يوم")
+                st.write(f"- أيام التشغيل الفعلية التي سجلت مبيعات: {actual_active_days} يوم")
+                st.write(f"- **أيام العمل المعتمدة في القسمة:** {effective_working_days} يوم")
+                st.write(f"- إجمالي العمليات المدفوعة للفروع: {paid_tx_count:,} عملية")
         
+        st.markdown("---")
         bar1, bar2, bar3 = st.columns(3)
         with bar1:
             st.metric("🎯 نسبة تغطية المصاريف والتزامات", f"{break_even_pct:.1f}%")
@@ -1567,12 +1629,7 @@ elif role == "admin":
                 st.info("لا توجد مصروفات مسجلة اليوم.")
 
         st.markdown("---")
-        if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
-            d_start, d_end = date_range
-        else:
-            d_start, d_end = min_date, max_date
-
-        all_calendar_days = pd.date_range(start=d_start, end=d_end).strftime('%Y-%m-%d').tolist()
+        all_calendar_days = pd.date_range(start=start_dt, end=end_dt).strftime('%Y-%m-%d').tolist()
         base_days_df = pd.DataFrame({'date': all_calendar_days})
 
         if not tx_subset.empty:
@@ -1646,6 +1703,146 @@ elif role == "admin":
 
         styled_df = display_df.style.apply(color_profit_rows, axis=1)
         st.dataframe(styled_df, use_container_width=True, hide_index=True)
+
+        # ==============================================================
+        # جراف الأداء الشهري (من بداية قاعدة البيانات — للفروع الثابتة فقط)
+        # وجراف توزيع أحجام العمليات (مؤشر التسعير والباقات)
+        # ==============================================================
+        st.markdown("---")
+        branch_label_for_charts = "كل الفروع (9A + Heaven)" if selected_branch in ["الكل", "Events"] else f"فرع {selected_branch}"
+        col_m1, col_m2 = st.columns([1.4, 1])
+
+        with col_m1:
+            st.markdown(f"##### 📆 الأداء الشهري من بداية الشغل — {branch_label_for_charts}")
+            if not all_tx_raw.empty:
+                m_tx = all_tx_raw[all_tx_raw['branch'].isin(branch_scope_list)].copy()
+            else:
+                m_tx = pd.DataFrame()
+
+            if not all_exp_raw.empty:
+                if selected_branch in ["الكل", "Events"]:
+                    m_exp = all_exp_raw[all_exp_raw['branch'].isin(["9A", "Heaven", "General"])].copy()
+                else:
+                    m_exp = all_exp_raw[all_exp_raw['branch'].isin([selected_branch, "General"])].copy()
+            else:
+                m_exp = pd.DataFrame()
+
+            all_months_set = set()
+            if not m_tx.empty:
+                m_tx['month'] = pd.to_datetime(m_tx['date']).dt.to_period('M').astype(str)
+                all_months_set.update(m_tx['month'].unique())
+            if not m_exp.empty:
+                m_exp['month'] = pd.to_datetime(m_exp['operational_date']).dt.to_period('M').astype(str)
+                all_months_set.update(m_exp['month'].unique())
+
+            if all_months_set:
+                sorted_months = sorted(list(all_months_set))
+                monthly_rows = []
+                cost_9a = float(cfg_9a.get("cost_per_print", 1.1))
+                cost_h = float(cfg_heaven.get("cost_per_print", 1.1))
+
+                for m_str in sorted_months:
+                    sub_t = m_tx[m_tx['month'] == m_str] if not m_tx.empty else pd.DataFrame()
+                    sub_e = m_exp[m_exp['month'] == m_str] if not m_exp.empty else pd.DataFrame()
+
+                    m_rev = float(sub_t['amount_paid'].sum()) if not sub_t.empty else 0.0
+                    m_exp_amt = float(sub_e['amount'].sum()) if not sub_e.empty else 0.0
+
+                    if not sub_t.empty:
+                        p_9a_m = sub_t[sub_t['branch'] == '9A']['prints_count'].sum()
+                        p_h_m = sub_t[sub_t['branch'] == 'Heaven']['prints_count'].sum()
+                        m_cogs = (p_9a_m * cost_9a) + (p_h_m * cost_h)
+                    else:
+                        m_cogs = 0.0
+
+                    m_profit = m_rev - (m_exp_amt + m_cogs)
+                    monthly_rows.append({
+                        "month": m_str,
+                        "revenue": m_rev,
+                        "profit": m_profit
+                    })
+
+                monthly_perf_df = pd.DataFrame(monthly_rows)
+                fig_monthly = go.Figure()
+                fig_monthly.add_trace(go.Bar(
+                    x=monthly_perf_df['month'],
+                    y=monthly_perf_df['revenue'],
+                    name='الإيراد الشهري (ج.م)',
+                    marker_color='#636EFA',
+                    text=monthly_perf_df['revenue'].apply(lambda v: f"{v:,.0f}"),
+                    textposition='outside'
+                ))
+                fig_monthly.add_trace(go.Bar(
+                    x=monthly_perf_df['month'],
+                    y=monthly_perf_df['profit'],
+                    name='صافي الربح الفعلي (ج.م)',
+                    marker_color='#00CC96',
+                    text=monthly_perf_df['profit'].apply(lambda v: f"{v:,.0f}"),
+                    textposition='outside'
+                ))
+                fig_monthly.update_layout(
+                    barmode='group',
+                    xaxis=dict(title='الشهر', type='category'),
+                    yaxis=dict(title='المبلغ (ج.م)'),
+                    hovermode='x unified',
+                    legend=dict(orientation='h', y=1.15),
+                    margin=dict(l=20, r=20, t=35, b=20),
+                    paper_bgcolor='rgba(0,0,0,0)',
+                    plot_bgcolor='rgba(0,0,0,0)'
+                )
+                st.plotly_chart(fig_monthly, use_container_width=True)
+            else:
+                st.info("لا توجد بيانات شهرية مسجلة للفروع بعد.")
+
+        with col_m2:
+            st.markdown(f"##### 📦 توزيع أحجام العمليات المدفوعة — {branch_label_for_charts}")
+            if not paid_branch_tx.empty:
+                def categorize_prints(p):
+                    if p == 1:
+                        return "1 ورقة (فردي)"
+                    elif p == 2:
+                        return "2 ورقة"
+                    elif p == 3:
+                        return "3 ورقات"
+                    else:
+                        return "4+ ورقات (عروض)"
+
+                paid_branch_tx['size_group'] = paid_branch_tx['prints_count'].apply(categorize_prints)
+                size_order = ["1 ورقة (فردي)", "2 ورقة", "3 ورقات", "4+ ورقات (عروض)"]
+                size_summary = paid_branch_tx.groupby('size_group').agg(
+                    tx_count=('id', 'count'),
+                    total_rev=('amount_paid', 'sum')
+                ).reindex(size_order).fillna(0).reset_index()
+
+                total_paid_ops = size_summary['tx_count'].sum()
+                size_summary['pct'] = (size_summary['tx_count'] / total_paid_ops * 100.0) if total_paid_ops > 0 else 0.0
+                size_summary['label_text'] = size_summary.apply(
+                    lambda r: f"{int(r['tx_count'])} ({r['pct']:.1f}%)", axis=1
+                )
+
+                fig_size = px.bar(
+                    size_summary,
+                    x='size_group',
+                    y='tx_count',
+                    text='label_text',
+                    color='size_group',
+                    custom_data=['total_rev', 'pct'],
+                    labels={'size_group': 'حجم العملية', 'tx_count': 'عدد العمليات'},
+                    color_discrete_sequence=['#636EFA', '#00CC96', '#AB63FA', '#FFA15A']
+                )
+                fig_size.update_traces(
+                    textposition='outside',
+                    hovertemplate="<b>%{x}</b><br>عدد العمليات: %{y:,} (%{customdata[1]:.1f}%)<br>إجمالي الإيراد: %{customdata[0]:,.0f} ج.م<extra></extra>"
+                )
+                fig_size.update_layout(
+                    showlegend=False,
+                    margin=dict(l=20, r=20, t=35, b=20),
+                    paper_bgcolor='rgba(0,0,0,0)',
+                    plot_bgcolor='rgba(0,0,0,0)'
+                )
+                st.plotly_chart(fig_size, use_container_width=True)
+            else:
+                st.info("لا توجد عمليات مدفوعة للفروع في الفترة المحددة.")
 
         col_chart1, col_chart2 = st.columns(2)
         with col_chart1:
