@@ -1273,9 +1273,12 @@ elif role == "admin":
         profit_days_count = max(total_days_in_month - break_even_days_needed, 0) if total_rev_all >= total_obligations else 0
 
         # ==============================================================
-        # حساب مؤشرات التسعير وحركة الزباين (للفروع الثابتة والعمليات المدفوعة فقط - بدون إيفنتات)
+        # حساب مؤشرات التسعير وحركة الزباين (الفروع فقط - مدفوعة فقط - بدون إيفنتات)
+        # 1) للفترة المحددة بالفلتر الزمني
+        # 2) من أول تاريخ عمل في الداتا بيز حتى الآن (تراكمي من البداية)
         # ==============================================================
         branch_scope_list = ["9A", "Heaven"] if selected_branch in ["الكل", "Events"] else [selected_branch]
+
         if not filtered_tx.empty:
             paid_branch_tx = filtered_tx[
                 (filtered_tx['branch'].isin(branch_scope_list)) &
@@ -1284,17 +1287,48 @@ elif role == "admin":
         else:
             paid_branch_tx = pd.DataFrame()
 
-        paid_tx_count = len(paid_branch_tx)
-        paid_tx_rev = float(paid_branch_tx['amount_paid'].sum()) if not paid_branch_tx.empty else 0.0
-        avg_tx_value = (paid_tx_rev / paid_tx_count) if paid_tx_count > 0 else 0.0
+        if not all_tx_raw.empty:
+            all_time_paid_branch_tx = all_tx_raw[
+                (all_tx_raw['branch'].isin(branch_scope_list)) &
+                (all_tx_raw['amount_paid'] > 0)
+            ].copy()
+        else:
+            all_time_paid_branch_tx = pd.DataFrame()
 
-        # حساب متوسط عدد الزباين اليومي بمراعاة 4 أيام إجازة شهرية
+        # --- الفترة المحددة ---
+        period_paid_count = len(paid_branch_tx)
+        period_paid_rev = float(paid_branch_tx['amount_paid'].sum()) if not paid_branch_tx.empty else 0.0
+        period_avg_tx_value = (period_paid_rev / period_paid_count) if period_paid_count > 0 else 0.0
+
         total_period_days = max((end_dt - start_dt).days + 1, 1)
-        proportional_leave_days = round(4.0 * (total_period_days / 30.0))
-        expected_working_days = max(total_period_days - proportional_leave_days, 1)
-        actual_active_days = paid_branch_tx['date'].nunique() if not paid_branch_tx.empty else 0
-        effective_working_days = max(expected_working_days, actual_active_days, 1)
-        avg_daily_customers = paid_tx_count / effective_working_days
+        period_leave_days = round(4.0 * (total_period_days / 30.0))
+        period_expected_days = max(total_period_days - period_leave_days, 1)
+        period_active_days = paid_branch_tx['date'].nunique() if not paid_branch_tx.empty else 0
+        period_working_days = max(period_expected_days, period_active_days, 1)
+        period_avg_daily_customers = period_paid_count / period_working_days
+
+        # --- من أول تاريخ عمل حتى الآن ---
+        all_paid_count = len(all_time_paid_branch_tx)
+        all_paid_rev = float(all_time_paid_branch_tx['amount_paid'].sum()) if not all_time_paid_branch_tx.empty else 0.0
+        all_time_avg_tx_value = (all_paid_rev / all_paid_count) if all_paid_count > 0 else 0.0
+
+        if not all_time_paid_branch_tx.empty:
+            first_op_date = pd.to_datetime(all_time_paid_branch_tx['date']).min().date()
+            last_op_date = max(pd.to_datetime(all_time_paid_branch_tx['date']).max().date(), date.today())
+            all_time_span_days = max((last_op_date - first_op_date).days + 1, 1)
+            all_time_active_days = all_time_paid_branch_tx['date'].nunique()
+        else:
+            first_op_date = min_date
+            all_time_span_days = 1
+            all_time_active_days = 0
+
+        all_time_leave_days = round(4.0 * (all_time_span_days / 30.0))
+        all_time_expected_days = max(all_time_span_days - all_time_leave_days, 1)
+        all_time_working_days = max(all_time_expected_days, all_time_active_days, 1)
+        all_time_avg_daily_customers = all_paid_count / all_time_working_days
+
+        diff_avg_tx = period_avg_tx_value - all_time_avg_tx_value
+        diff_avg_daily = period_avg_daily_customers - all_time_avg_daily_customers
 
         with engine.connect() as conn:
             uncoll_sales = conn.execute(text("SELECT COALESCE(SUM(amount_paid), 0) FROM transactions WHERE is_collected = 0")).fetchone()[0]
@@ -1405,42 +1439,60 @@ elif role == "admin":
         with kpi8:
             st.metric("🗑️ تالف / 🎁 مجاني", f"{waste_count} تالف | {free_count} هدايا")
 
-        # صف مؤشرات التسعير والزباين للفروع فقط (مدفوعة وبدون إيفنتات)
+        # ==============================================================
+        # مؤشرات التسعير وحركة الزباين:
+        # صف أول: مطابق للفلتر الزمني الحالي
+        # صف ثاني تحتـه: من بداية أول يوم عمل حتى الآن للمقارنة الفورية
+        # ==============================================================
         st.markdown("---")
-        st.markdown("#### 🎯 مؤشرات التسعير وحركة الزباين (الفروع الثابتة — العمليات المدفوعة فقط)")
-        pr_c1, pr_c2 = st.columns(2)
-        with pr_c1:
-            st.metric(
-                "💳 متوسط قيمة العملية الواحدة (AOV)",
-                f"{avg_tx_value:,.1f} ج.م",
-                delta=f"من {paid_tx_count:,} عملية مدفوعة",
-                delta_color="off"
-            )
-            with st.popover("ℹ️ تفاصيل متوسط العملية للفروع"):
-                st.markdown("##### 💳 مقارنة متوسط العملية بين الفروع")
-                for b_item in ["9A", "Heaven"]:
-                    b_df = filtered_tx[(filtered_tx['branch'] == b_item) & (filtered_tx['amount_paid'] > 0)] if not filtered_tx.empty else pd.DataFrame()
-                    b_cnt = len(b_df)
-                    b_avg = (b_df['amount_paid'].sum() / b_cnt) if b_cnt > 0 else 0.0
-                    b_prints_avg = (b_df['prints_count'].sum() / b_cnt) if b_cnt > 0 else 0.0
-                    st.write(f"- فرع **{b_item}**: **{b_avg:,.1f} ج.م** ({b_cnt:,} عملية | متوسط {b_prints_avg:.1f} ورقة/عملية)")
-                st.caption("مستبعد منه الإيفنتات والعمليات المجانية (0 ج).")
+        st.markdown("#### 🎯 مؤشرات التسعير وحركة الزباين (الفروع الثابتة — المدفوعة فقط — بدون إيفنتات)")
 
-        with pr_c2:
+        # الصف الأول: مطابق للفلتر الزمني المتطبق
+        p_col1, p_col2 = st.columns(2)
+        with p_col1:
             st.metric(
-                "👥 متوسط عدد الزباين اليومي",
-                f"{avg_daily_customers:,.1f} زبون / يوم",
-                delta=f"على {effective_working_days} يوم عمل (بعد خصم {proportional_leave_days} إجازة)",
+                f"💳 متوسط قيمة العملية ({start_dt} إلى {end_dt})",
+                f"{period_avg_tx_value:,.1f} ج.م",
+                delta=f"{diff_avg_tx:+,.1f} ج عن المتوسط العام ({period_paid_count:,} عملية)",
+                delta_color="normal"
+            )
+        with p_col2:
+            st.metric(
+                f"👥 متوسط عدد الزباين اليومي ({start_dt} إلى {end_dt})",
+                f"{period_avg_daily_customers:,.1f} زبون / يوم",
+                delta=f"{diff_avg_daily:+.1f} زبون/يوم عن المتوسط العام ({period_working_days} يوم عمل)",
+                delta_color="normal"
+            )
+
+        # الصف الثاني تحتـه: من أول تاريخ عمل حتى الآن
+        a_col1, a_col2 = st.columns(2)
+        with a_col1:
+            st.metric(
+                f"📌 متوسط قيمة العملية (من البداية {first_op_date})",
+                f"{all_time_avg_tx_value:,.1f} ج.م",
+                delta=f"من {all_paid_count:,} عملية مدفوعة إجمالية",
                 delta_color="off"
             )
-            with st.popover("ℹ️ تفاصيل حساب متوسط الزباين اليومي"):
-                st.markdown("##### 👥 طريقة حساب أيام العمل")
-                st.write(f"- إجمالي أيام الفترة المحددة: {total_period_days} يوم")
-                st.write(f"- أيام الإجازة الشهرية المخصومة بالتناسب (4 أيام/شهر): {proportional_leave_days} يوم")
-                st.write(f"- أيام التشغيل الفعلية التي سجلت مبيعات: {actual_active_days} يوم")
-                st.write(f"- **أيام العمل المعتمدة في القسمة:** {effective_working_days} يوم")
-                st.write(f"- إجمالي العمليات المدفوعة للفروع: {paid_tx_count:,} عملية")
-        
+            with st.popover("ℹ️ تفصيل متوسط العملية لكل فرع"):
+                for b_item in ["9A", "Heaven"]:
+                    b_p_df = paid_branch_tx[paid_branch_tx['branch'] == b_item] if not paid_branch_tx.empty else pd.DataFrame()
+                    b_a_df = all_time_paid_branch_tx[all_time_paid_branch_tx['branch'] == b_item] if not all_time_paid_branch_tx.empty else pd.DataFrame()
+                    p_avg_b = (b_p_df['amount_paid'].sum() / len(b_p_df)) if len(b_p_df) > 0 else 0.0
+                    a_avg_b = (b_a_df['amount_paid'].sum() / len(b_a_df)) if len(b_a_df) > 0 else 0.0
+                    p_pr_b = (b_p_df['prints_count'].sum() / len(b_p_df)) if len(b_p_df) > 0 else 0.0
+                    st.write(f"- فرع **{b_item}**: الفترة **{p_avg_b:,.1f} ج** (متوسط {p_pr_b:.1f} ورق) | من البداية **{a_avg_b:,.1f} ج**")
+
+        with a_col2:
+            st.metric(
+                f"📌 متوسط عدد الزباين اليومي (من البداية {first_op_date})",
+                f"{all_time_avg_daily_customers:,.1f} زبون / يوم",
+                delta=f"على {all_time_working_days} يوم عمل (بعد خصم {all_time_leave_days} إجازة)",
+                delta_color="off"
+            )
+            with st.popover("ℹ️ تفصيل أيام العمل والإجازات"):
+                st.write(f"- **الفترة المختارة:** {total_period_days} يوم | إجازة نسبية: {period_leave_days} يوم | أيام عمل معتمدة: {period_working_days} يوم")
+                st.write(f"- **من البداية:** {all_time_span_days} يوم | إجازة نسبية: {all_time_leave_days} يوم | أيام عمل معتمدة: {all_time_working_days} يوم")
+
         st.markdown("---")
         bar1, bar2, bar3 = st.columns(3)
         with bar1:
