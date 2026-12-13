@@ -710,8 +710,12 @@ def complete_event_settlement(event_id: int, from_branch: str, prints_count: int
                 desc = f"مصروفات نقدية إيفنت #{event_id} ({ev['client_name']}): مواصلات={transport_cost:,.0f}ج، موظف={worker_cost:,.0f}ج"
                 conn.execute(text("""
                     INSERT INTO expenses (day_id, timestamp, date, branch, amount, description, created_by, category, event_id, paid_from)
-                    VALUES (:day_id, :ts, :date, :b, :amount, :desc, 'تسوية إيفنت', 'تشغيل إيفنتات', :ev_id, 'drawer')
-                """), {"day_id": d_id, "ts": now_str, "date": event_date, "b": from_branch if from_branch != "Warehouse" else "9A", "amount": cash_expenses, "desc": desc, "ev_id": event_id})
+                    VALUES (:day_id, :ts, :date, 'Events', :amount, :desc, 'تسوية إيفنت', 'تشغيل إيفنتات', :ev_id, 'safe')
+                """), {"day_id": d_id, "ts": now_str, "date": event_date, "amount": cash_expenses, "desc": desc, "ev_id": event_id})
+                conn.execute(text("""
+                    INSERT INTO safe_transactions (timestamp, date, type, amount, source_destination, notes)
+                    VALUES (:ts, :date, 'event_expense', :amount, 'مصروفات إيفنت', :notes)
+                """), {"ts": now_str, "date": event_date, "amount": -cash_expenses, "notes": desc})
 
             conn.execute(text("""
                 UPDATE events
@@ -1274,8 +1278,6 @@ elif role == "admin":
 
         # ==============================================================
         # حساب مؤشرات التسعير وحركة الزباين (الفروع فقط - مدفوعة فقط - بدون إيفنتات)
-        # 1) للفترة المحددة بالفلتر الزمني
-        # 2) من أول تاريخ عمل في الداتا بيز حتى الآن (تراكمي من البداية)
         # ==============================================================
         branch_scope_list = ["9A", "Heaven"] if selected_branch in ["الكل", "Events"] else [selected_branch]
 
@@ -1440,14 +1442,11 @@ elif role == "admin":
             st.metric("🗑️ تالف / 🎁 مجاني", f"{waste_count} تالف | {free_count} هدايا")
 
         # ==============================================================
-        # مؤشرات التسعير وحركة الزباين:
-        # صف أول: مطابق للفلتر الزمني الحالي
-        # صف ثاني تحتـه: من بداية أول يوم عمل حتى الآن للمقارنة الفورية
+        # مؤشرات التسعير وحركة الزباين
         # ==============================================================
         st.markdown("---")
         st.markdown("#### 🎯 مؤشرات التسعير وحركة الزباين (الفروع الثابتة — المدفوعة فقط — بدون إيفنتات)")
 
-        # الصف الأول: مطابق للفلتر الزمني المتطبق
         p_col1, p_col2 = st.columns(2)
         with p_col1:
             st.metric(
@@ -1464,7 +1463,6 @@ elif role == "admin":
                 delta_color="normal"
             )
 
-        # الصف الثاني تحتـه: من أول تاريخ عمل حتى الآن
         a_col1, a_col2 = st.columns(2)
         with a_col1:
             st.metric(
